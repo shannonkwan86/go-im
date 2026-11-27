@@ -18,6 +18,13 @@ end
 return 0
 `)
 
+var casRefreshScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+end
+return 0
+`)
+
 // RedisManager stores userID -> gatewayNodeID mappings in Redis.
 type RedisManager struct {
 	rdb *redis.Client
@@ -36,15 +43,11 @@ func (m *RedisManager) sessionKey(userID string) string {
 }
 
 func (m *RedisManager) Bind(ctx context.Context, userID, nodeID string) (string, error) {
-	key := m.sessionKey(userID)
-	prev, err := m.rdb.Get(ctx, key).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return "", err
+	prev, err := m.rdb.SetArgs(ctx, m.sessionKey(userID), nodeID, redis.SetArgs{TTL: m.ttl, Get: true}).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
 	}
-	if err := m.rdb.Set(ctx, key, nodeID, m.ttl).Err(); err != nil {
-		return "", err
-	}
-	return prev, nil
+	return prev, err
 }
 
 func (m *RedisManager) Unbind(ctx context.Context, userID, nodeID string) error {
@@ -52,7 +55,7 @@ func (m *RedisManager) Unbind(ctx context.Context, userID, nodeID string) error 
 }
 
 func (m *RedisManager) Refresh(ctx context.Context, userID, nodeID string) error {
-	return m.rdb.Set(ctx, m.sessionKey(userID), nodeID, m.ttl).Err()
+	return casRefreshScript.Run(ctx, m.rdb, []string{m.sessionKey(userID)}, nodeID, m.ttl.Milliseconds()).Err()
 }
 
 func (m *RedisManager) GetUserGateway(ctx context.Context, userID string) (string, error) {

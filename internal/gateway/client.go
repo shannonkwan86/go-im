@@ -27,7 +27,7 @@ type PacketHandler interface {
 }
 
 // Client represents a single authenticated WebSocket connection.
-// All writes go through sendCh and are drained by a single writePump goroutine,
+// A single writePump goroutine handles outbound packets,
 // eliminating concurrent write races and preserving strict FIFO message ordering.
 type Client struct {
 	UserID  string
@@ -36,6 +36,7 @@ type Client struct {
 	handler PacketHandler
 
 	sendCh    chan []byte
+	kickCh    chan protocol.Packet
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -50,7 +51,15 @@ func NewClient(userID string, conn *websocket.Conn, hub *Hub, handler PacketHand
 		hub:     hub,
 		handler: handler,
 		sendCh:  make(chan []byte, sendBufSize),
+		kickCh:  make(chan protocol.Packet, 1),
 		done:    make(chan struct{}),
+	}
+}
+
+func (c *Client) kick(reason string) {
+	select {
+	case c.kickCh <- protocol.Packet{Type: protocol.TypeKick, Error: reason, Timestamp: time.Now().UnixMilli()}:
+	default:
 	}
 }
 
@@ -107,6 +116,10 @@ func (c *Client) writePump() {
 	for {
 		select {
 		case <-c.done:
+			return
+		case pkt := <-c.kickCh:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			_ = c.conn.WriteJSON(pkt)
 			return
 		case msg := <-c.sendCh:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))

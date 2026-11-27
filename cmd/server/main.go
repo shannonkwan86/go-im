@@ -63,11 +63,30 @@ func main() {
 	sessMgr := session.NewRedisManager(rdb, cfg.SessionTTL)
 	streamTransport := message.NewRedisStreamTransport(rdb)
 	hub := gateway.NewHub(cfg.NodeID, sessMgr)
+	hub.SetCrossNodeKickHandler(func(ctx context.Context, targetNodeID, userID string) error {
+		return streamTransport.PublishToGateway(ctx, targetNodeID, protocol.Packet{Type: protocol.TypeKick, To: userID})
+	})
 	msgSvc := message.NewService(cfg.NodeID, msgStore, sessMgr, reg, streamTransport, hub)
 
-	// Start Redis Stream consumer placeholder (Step 2 will implement XREADGROUP + ACK + Pending).
-	if err := streamTransport.StartConsumer(ctx, cfg.NodeID, func(_ context.Context, pkt protocol.Packet) error {
-		hub.SendToLocalUser(pkt.To, pkt)
+	// Start consuming packets addressed to this gateway.
+	if err := streamTransport.StartConsumer(ctx, cfg.NodeID, func(ctx context.Context, pkt protocol.Packet) error {
+		if pkt.Type == protocol.TypeKick {
+			node, err := sessMgr.GetUserGateway(ctx, pkt.To)
+			if err != nil {
+				return err
+			}
+			if node != cfg.NodeID {
+				hub.KickLocalUser(pkt.To)
+			}
+			return nil
+		}
+		online, queued := hub.QueueLocalPacket(pkt.To, pkt)
+		if !online {
+			return message.ErrRecipientOffline
+		}
+		if !queued {
+			return errors.New("local send queue unavailable")
+		}
 		return nil
 	}); err != nil {
 		log.Fatalf("[boot] start stream consumer failed: %v", err)
@@ -75,6 +94,7 @@ func main() {
 
 	// 4. Start HTTP / WebSocket server.
 	gwServer := gateway.NewServer(cfg.NodeID, hub, msgSvc, cfg.SendBufSize)
+	gwServer.SetAuthSecret(cfg.AuthSecret)
 	httpSrv := &http.Server{
 		Addr:    cfg.HTTPAddr,
 		Handler: gwServer.Handler(),

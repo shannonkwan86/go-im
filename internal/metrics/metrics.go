@@ -23,4 +23,14 @@ var (
 		Name: "im_send_queue_dropped_total",
 		Help: "Total number of outbound messages dropped due to full client send queue.",
 	})
+
+	StreamConsumeTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "im_stream_consume_total",
+		Help: "Total stream consumption outcomes.",
+	}, []string{"status"})
+
+	MessageDeliveryDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name: "im_message_delivery_duration_seconds",
+		Help: "Time spent persisting and routing an incoming chat message.",
+	})
 )
