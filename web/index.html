@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>go-im MVP 测试页</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 32px auto; padding: 0 16px; }
+    .row { display: flex; gap: 8px; margin-bottom: 12px; }
+    input { padding: 8px; flex: 1; }
+    button { padding: 8px 14px; cursor: pointer; }
+    #log { border: 1px solid #ccc; height: 320px; overflow-y: auto; padding: 10px; background: #fafafa; font-family: monospace; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h2>go-im WebSocket MVP 测试页</h2>
+  <div class="row">
+    <input id="uid" value="alice" placeholder="我的用户 ID (如 alice)" />
+    <button onclick="connect()">连接</button>
+    <button onclick="disconnect()">断开</button>
+    <button onclick="syncOffline()">拉取离线消息</button>
+  </div>
+  <div class="row">
+    <input id="to" value="bob" placeholder="接收方 ID (如 bob)" />
+    <input id="content" placeholder="输入消息内容..." />
+    <button onclick="sendChat()">发送</button>
+  </div>
+  <div id="log"></div>
+
+  <script>
+    let ws = null;
+    let lastSeq = 0;
+
+    function appendLog(text) {
+      const el = document.getElementById('log');
+      const line = document.createElement('div');
+      line.textContent = `[${new Date().toLocaleTimeString()}] ${text}`;
+      el.appendChild(line);
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function connect() {
+      const uid = document.getElementById('uid').value.trim();
+      if (!uid) return alert('请输入用户 ID');
+      if (ws) ws.close();
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${location.host}/ws?uid=${encodeURIComponent(uid)}`);
+      ws.onopen = () => appendLog(`已连接为 ${uid}`);
+      ws.onclose = () => appendLog('连接已关闭');
+      ws.onerror = (e) => appendLog('连接错误');
+      ws.onmessage = (evt) => {
+        const pkt = JSON.parse(evt.data);
+        if (pkt.seq && pkt.seq > lastSeq) lastSeq = pkt.seq;
+        appendLog(`收到: ${evt.data}`);
+      };
+    }
+
+    function disconnect() {
+      if (ws) { ws.close(); ws = null; }
+    }
+
+    function sendChat() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return alert('请先连接');
+      const to = document.getElementById('to').value.trim();
+      const content = document.getElementById('content').value.trim();
+      if (!to || !content) return;
+      const pkt = {
+        type: 'chat',
+        msg_id: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+        to,
+        content
+      };
+      ws.send(JSON.stringify(pkt));
+      appendLog(`发送: ${JSON.stringify(pkt)}`);
+      document.getElementById('content').value = '';
+    }
+
+    function syncOffline() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return alert('请先连接');
+      const pkt = { type: 'sync', last_seq: lastSeq };
+      ws.send(JSON.stringify(pkt));
+      appendLog(`拉取离线: ${JSON.stringify(pkt)}`);
+    }
+  </script>
+</body>
+</html>
