@@ -5,5 +5,5 @@ scrape_configs:
   - job_name: "go-im-gateways"
     static_configs:
       - targets:
-          - "host.docker.internal:8081"
-          - "host.docker.internal:8082"
+          - "gateway-1:8081"
+          - "gateway-2:8082"
