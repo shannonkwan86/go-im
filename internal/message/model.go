@@ -1,0 +1,25 @@
+package message
+
+import "time"
+
+const (
+	ChatTypeSingle = "single"
+	ChatTypeGroup  = "group"
+)
+
+// Message represents a persisted IM message in MySQL.
+// MsgID has a UNIQUE constraint to guarantee idempotent persistence on retries.
+type Message struct {
+	ID         uint64    `gorm:"primaryKey;autoIncrement"`
+	MsgID      string    `gorm:"type:varchar(64);uniqueIndex:uk_msg_id;not null"`
+	ChatType   string    `gorm:"type:varchar(16);not null;default:'single'"`
+	FromUserID string    `gorm:"type:varchar(64);not null;index:idx_from_user"`
+	ToUserID   string    `gorm:"type:varchar(64);not null;index:idx_to_user_id,priority:1"`
+	GroupID    string    `gorm:"type:varchar(64);not null;default:'';index:idx_group_id"`
+	Content    string    `gorm:"type:text;not null"`
+	CreatedAt  time.Time `gorm:"autoCreateTime"`
+}
+
+func (Message) TableName() string {
+	return "messages"
+}
