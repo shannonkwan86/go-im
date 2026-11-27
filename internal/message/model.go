@@ -23,3 +23,11 @@ type Message struct {
 func (Message) TableName() string {
 	return "messages"
 }
+
+// GroupMember associates a user with a group.
+type GroupMember struct {
+	ID        uint64 `gorm:"primaryKey;autoIncrement"`
+	GroupID   string `gorm:"type:varchar(64);not null;uniqueIndex:uk_group_user"`
+	UserID    string `gorm:"type:varchar(64);not null;uniqueIndex:uk_group_user"`
+	CreatedAt time.Time
+}

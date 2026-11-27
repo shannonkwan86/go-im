@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"go-im/internal/metrics"
@@ -50,6 +51,8 @@ func NewService(
 // HandleChat processes an incoming chat packet from a connected client.
 // It returns an ACK packet for the sender once the message is idempotently persisted.
 func (s *Service) HandleChat(ctx context.Context, fromUserID string, pkt protocol.Packet) (protocol.Packet, error) {
+	start := time.Now()
+	defer func() { metrics.MessageDeliveryDuration.Observe(time.Since(start).Seconds()) }()
 	if pkt.MsgID == "" {
 		pkt.MsgID = uuid.NewString()
 	}
@@ -107,25 +110,29 @@ func (s *Service) handleSingleChat(ctx context.Context, pkt protocol.Packet) (pr
 }
 
 func (s *Service) deliverToUser(ctx context.Context, targetUserID string, pkt protocol.Packet) {
+	chatType := ChatTypeSingle
+	if pkt.GroupID != "" {
+		chatType = ChatTypeGroup
+	}
 	targetNode, err := s.sessions.GetUserGateway(ctx, targetUserID)
 	if err != nil {
 		log.Printf("[message] lookup session failed for user=%s: %v (degraded to offline)", targetUserID, err)
-		metrics.MessagesTotal.WithLabelValues(ChatTypeSingle, "offline_degraded").Inc()
+		metrics.MessagesTotal.WithLabelValues(chatType, "offline_degraded").Inc()
 		return
 	}
 
 	// Case A: User is offline -> message is already persisted in MySQL for offline pull.
 	if targetNode == "" {
-		metrics.MessagesTotal.WithLabelValues(ChatTypeSingle, "offline").Inc()
+		metrics.MessagesTotal.WithLabelValues(chatType, "offline").Inc()
 		return
 	}
 
 	// Case B: User is on this gateway instance -> push directly to local send queue.
 	if targetNode == s.nodeID {
 		if ok := s.local.SendToLocalUser(targetUserID, pkt); ok {
-			metrics.MessagesTotal.WithLabelValues(ChatTypeSingle, "delivered_local").Inc()
+			metrics.MessagesTotal.WithLabelValues(chatType, "delivered_local").Inc()
 		} else {
-			metrics.MessagesTotal.WithLabelValues(ChatTypeSingle, "offline").Inc()
+			metrics.MessagesTotal.WithLabelValues(chatType, "offline").Inc()
 		}
 		return
 	}
@@ -134,26 +141,48 @@ func (s *Service) deliverToUser(ctx context.Context, targetUserID string, pkt pr
 	alive, err := s.registry.IsNodeAlive(ctx, targetNode)
 	if err != nil || !alive {
 		log.Printf("[message] target gateway=%s is dead/unreachable for user=%s, degraded to offline", targetNode, targetUserID)
-		metrics.MessagesTotal.WithLabelValues(ChatTypeSingle, "node_down_degraded").Inc()
+		metrics.MessagesTotal.WithLabelValues(chatType, "node_down_degraded").Inc()
 		return
 	}
 
 	if s.transport != nil {
 		if err := s.transport.PublishToGateway(ctx, targetNode, pkt); err != nil {
 			log.Printf("[message] publish to stream gw=%s failed: %v (degraded to offline)", targetNode, err)
-			metrics.MessagesTotal.WithLabelValues(ChatTypeSingle, "stream_error").Inc()
+			metrics.MessagesTotal.WithLabelValues(chatType, "stream_error").Inc()
 			return
 		}
-		metrics.MessagesTotal.WithLabelValues(ChatTypeSingle, "forwarded_stream").Inc()
+		metrics.MessagesTotal.WithLabelValues(chatType, "forwarded_stream").Inc()
 	}
 }
 
-func (s *Service) handleGroupChat(_ context.Context, _ protocol.Packet) (protocol.Packet, error) {
-	// TODO(group-chat):
-	// 1. Persist group message in MySQL with ChatTypeGroup & GroupID.
-	// 2. Query s.store.ListGroupMembers(ctx, pkt.GroupID).
-	// 3. Fan-out: for each member != pkt.From, call s.deliverToUser(ctx, memberID, pkt).
-	return protocol.Packet{}, fmt.Errorf("group chat is not implemented in MVP yet (TODO)")
+func (s *Service) handleGroupChat(ctx context.Context, pkt protocol.Packet) (protocol.Packet, error) {
+	members, err := s.store.ListGroupMembers(ctx, pkt.GroupID)
+	if err != nil {
+		return protocol.Packet{}, fmt.Errorf("list group members: %w", err)
+	}
+	if !slices.Contains(members, pkt.From) {
+		return protocol.Packet{}, fmt.Errorf("sender is not a member of the group")
+	}
+
+	msg := &Message{
+		MsgID: pkt.MsgID, ChatType: ChatTypeGroup, GroupID: pkt.GroupID,
+		FromUserID: pkt.From, Content: pkt.Content,
+	}
+	inserted, err := s.store.SaveIdempotent(ctx, msg)
+	if err != nil {
+		return protocol.Packet{}, err
+	}
+	pkt.Seq = msg.ID
+	if inserted {
+		for _, memberID := range members {
+			if memberID != pkt.From {
+				memberPkt := pkt
+				memberPkt.To = memberID
+				s.deliverToUser(ctx, memberID, memberPkt)
+			}
+		}
+	}
+	return protocol.Packet{Type: protocol.TypeAck, MsgID: pkt.MsgID, Seq: pkt.Seq, Timestamp: time.Now().UnixMilli()}, nil
 }
 
 // PullOffline fetches persisted messages for userID with ID > lastSeq.
@@ -169,7 +198,7 @@ func (s *Service) PullOffline(ctx context.Context, userID string, lastSeq uint64
 			MsgID:     m.MsgID,
 			Seq:       m.ID,
 			From:      m.FromUserID,
-			To:        m.ToUserID,
+			To:        userID,
 			GroupID:   m.GroupID,
 			Content:   m.Content,
 			Timestamp: m.CreatedAt.UnixMilli(),

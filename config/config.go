@@ -19,6 +19,7 @@ type Config struct {
 	HeartbeatTTL time.Duration
 	SessionTTL   time.Duration
 	SendBufSize  int
+	AuthSecret   string
 }
 
 func Load() *Config {
@@ -32,6 +33,7 @@ func Load() *Config {
 		HeartbeatTTL: time.Duration(getEnvInt("HEARTBEAT_TTL_SEC", 15)) * time.Second,
 		SessionTTL:   time.Duration(getEnvInt("SESSION_TTL_SEC", 60)) * time.Second,
 		SendBufSize:  getEnvInt("SEND_BUF_SIZE", 256),
+		AuthSecret:   getEnv("AUTH_SECRET", ""),
 	}
 }
 

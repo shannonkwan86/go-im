@@ -3,6 +3,7 @@ package message_test
 import (
 	"context"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ type memStore struct {
 	nextID  uint64
 	byMsgID map[string]message.Message
 	list    []message.Message
+	groups  map[string][]string
 }
 
 func newMemStore() *memStore {
@@ -48,7 +50,8 @@ func (s *memStore) ListOfflineMessages(_ context.Context, userID string, afterSe
 	defer s.mu.Unlock()
 	var res []message.Message
 	for _, m := range s.list {
-		if m.ToUserID == userID && m.ID > afterSeq {
+		groupMessage := m.ChatType == message.ChatTypeGroup && m.FromUserID != userID && slices.Contains(s.groups[m.GroupID], userID)
+		if m.ID > afterSeq && (m.ToUserID == userID || groupMessage) {
 			res = append(res, m)
 			if len(res) >= limit {
 				break
@@ -58,8 +61,8 @@ func (s *memStore) ListOfflineMessages(_ context.Context, userID string, afterSe
 	return res, nil
 }
 
-func (s *memStore) ListGroupMembers(_ context.Context, _ string) ([]string, error) {
-	return nil, nil
+func (s *memStore) ListGroupMembers(_ context.Context, groupID string) ([]string, error) {
+	return s.groups[groupID], nil
 }
 
 type memSession struct {
@@ -103,11 +106,11 @@ func (m *memSession) GetUserGateway(_ context.Context, userID string) (string, e
 
 type memRegistry struct{}
 
-func (memRegistry) Register(context.Context, string, string) error        { return nil }
-func (memRegistry) StartHeartbeat(context.Context, string, string)        {}
-func (memRegistry) Unregister(context.Context, string) error              { return nil }
-func (memRegistry) IsNodeAlive(context.Context, string) (bool, error)     { return true, nil }
-func (memRegistry) ListNodes(context.Context) ([]string, error)           { return []string{"gw-1"}, nil }
+func (memRegistry) Register(context.Context, string, string) error    { return nil }
+func (memRegistry) StartHeartbeat(context.Context, string, string)    {}
+func (memRegistry) Unregister(context.Context, string) error          { return nil }
+func (memRegistry) IsNodeAlive(context.Context, string) (bool, error) { return true, nil }
+func (memRegistry) ListNodes(context.Context) ([]string, error)       { return []string{"gw-1"}, nil }
 
 func TestSingleChatIdempotencyAndOfflineSync(t *testing.T) {
 	store := newMemStore()
@@ -213,5 +216,48 @@ func TestSingleChatIdempotencyAndOfflineSync(t *testing.T) {
 	}
 	if synced.MsgID != "msg-002" || synced.Content != "offline hello" {
 		t.Fatalf("unexpected synced msg: %+v", synced)
+	}
+}
+
+type capturedStream struct{ packets []protocol.Packet }
+
+func (s *capturedStream) PublishToGateway(_ context.Context, _ string, pkt protocol.Packet) error {
+	s.packets = append(s.packets, pkt)
+	return nil
+}
+
+func (*capturedStream) StartConsumer(context.Context, string, func(context.Context, protocol.Packet) error) error {
+	return nil
+}
+
+func TestGroupChatFanoutAndOfflineSync(t *testing.T) {
+	ctx := context.Background()
+	store, sess, stream := newMemStore(), newMemSession(), &capturedStream{}
+	store.groups = map[string][]string{"g1": {"alice", "bob", "charlie"}}
+	for _, user := range []string{"alice", "bob"} {
+		_, _ = sess.Bind(ctx, user, "gw-2")
+	}
+	svc := message.NewService("gw-1", store, sess, memRegistry{}, stream, nil)
+	pkt := protocol.Packet{Type: protocol.TypeChat, MsgID: "group-msg", GroupID: "g1"}
+	for range 2 {
+		if ack, err := svc.HandleChat(ctx, "alice", pkt); err != nil || ack.Type != protocol.TypeAck || ack.Seq != 1 {
+			t.Fatalf("group ACK = %+v, %v", ack, err)
+		}
+	}
+	if len(stream.packets) != 1 || stream.packets[0].To != "bob" || stream.packets[0].GroupID != "g1" {
+		t.Fatalf("expected one packet for Bob, got %+v", stream.packets)
+	}
+	for _, user := range []string{"charlie", "alice", "outsider"} {
+		synced, err := svc.PullOffline(ctx, user, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if user == "charlie" {
+			if len(synced) != 1 || synced[0].MsgID != pkt.MsgID || synced[0].GroupID != pkt.GroupID {
+				t.Fatalf("Charlie sync = %+v", synced)
+			}
+		} else if len(synced) != 0 {
+			t.Fatalf("%s received group history: %+v", user, synced)
+		}
 	}
 }

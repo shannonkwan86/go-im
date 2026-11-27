@@ -12,6 +12,5 @@ type Store interface {
 	ListOfflineMessages(ctx context.Context, userID string, afterSeq uint64, limit int) ([]Message, error)
 
 	// ListGroupMembers returns all userIDs belonging to groupID.
-	// TODO(group-chat): implement group_members table and query.
 	ListGroupMembers(ctx context.Context, groupID string) ([]string, error)
 }

@@ -17,9 +17,9 @@ func NewMySQLStore(db *gorm.DB) *MySQLStore {
 	return &MySQLStore{db: db}
 }
 
-// AutoMigrate ensures the messages table exists during local development.
+// AutoMigrate ensures the message and group membership tables exist during local development.
 func (s *MySQLStore) AutoMigrate() error {
-	return s.db.AutoMigrate(&Message{})
+	return s.db.AutoMigrate(&Message{}, &GroupMember{})
 }
 
 func (s *MySQLStore) SaveIdempotent(ctx context.Context, msg *Message) (bool, error) {
@@ -49,7 +49,8 @@ func (s *MySQLStore) ListOfflineMessages(ctx context.Context, userID string, aft
 	}
 	var msgs []Message
 	err := s.db.WithContext(ctx).
-		Where("to_user_id = ? AND id > ?", userID, afterSeq).
+		Where("id > ? AND (to_user_id = ? OR (chat_type = ? AND from_user_id <> ? AND group_id IN (SELECT group_id FROM group_members WHERE user_id = ?)))",
+			afterSeq, userID, ChatTypeGroup, userID, userID).
 		Order("id ASC").
 		Limit(limit).
 		Find(&msgs).Error
@@ -59,7 +60,8 @@ func (s *MySQLStore) ListOfflineMessages(ctx context.Context, userID string, aft
 	return msgs, nil
 }
 
-func (s *MySQLStore) ListGroupMembers(_ context.Context, _ string) ([]string, error) {
-	// TODO(group-chat): query group_members table in MySQL (with optional Redis cache).
-	return nil, nil
+func (s *MySQLStore) ListGroupMembers(ctx context.Context, groupID string) ([]string, error) {
+	var members []string
+	err := s.db.WithContext(ctx).Model(&GroupMember{}).Where("group_id = ?", groupID).Pluck("user_id", &members).Error
+	return members, err
 }

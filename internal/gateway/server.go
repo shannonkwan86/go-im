@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"log"
 	"net/http"
 
@@ -23,10 +26,12 @@ type Server struct {
 	handler     PacketHandler
 	sendBufSize int
 	router      *gin.Engine
+	authSecret  string
 }
 
 func NewServer(nodeID string, hub *Hub, handler PacketHandler, sendBufSize int) *Server {
-	router := gin.Default()
+	router := gin.New()
+	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
 	s := &Server{
 		nodeID:      nodeID,
 		hub:         hub,
@@ -36,6 +41,11 @@ func NewServer(nodeID string, hub *Hub, handler PacketHandler, sendBufSize int) 
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetAuthSecret configures signature verification before the server starts.
+func (s *Server) SetAuthSecret(secret string) {
+	s.authSecret = secret
 }
 
 func (s *Server) registerRoutes() {
@@ -55,12 +65,19 @@ func (s *Server) registerRoutes() {
 }
 
 func (s *Server) handleWS(c *gin.Context) {
-	// Simple MVP auth via query param: ws://localhost:8081/ws?uid=alice
-	// TODO(auth): replace with JWT token verification in query/header or first auth frame.
 	userID := c.Query("uid")
 	if userID == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing uid query parameter"})
 		return
+	}
+	if s.authSecret != "" {
+		signature, err := hex.DecodeString(c.Query("sig"))
+		mac := hmac.New(sha256.New, []byte(s.authSecret))
+		_, _ = mac.Write([]byte(userID))
+		if err != nil || !hmac.Equal(signature, mac.Sum(nil)) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid signature"})
+			return
+		}
 	}
 
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
