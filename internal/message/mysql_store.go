@@ -19,7 +19,8 @@ func NewMySQLStore(db *gorm.DB) *MySQLStore {
 
 // AutoMigrate ensures the message and group membership tables exist during local development.
 func (s *MySQLStore) AutoMigrate() error {
-	return s.db.AutoMigrate(&Message{}, &GroupMember{})
+	return s.db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci").
+		AutoMigrate(&Message{}, &GroupMember{})
 }
 
 func (s *MySQLStore) SaveIdempotent(ctx context.Context, msg *Message) (bool, error) {
