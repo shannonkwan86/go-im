@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "sequence",
+  "quality": "showcase",
+  "specification": {
+    "path": "/home/gsh/Code/Projects/go-im/.archify/sequence-conn-lifecycle-20261128-112700/candidate.json",
+    "sha256": "9e17edd8ac70f21bc44283cf77e110555be4a55b0f98136d96676d44d916bb22",
+    "bytes": 6757
+  },
+  "artifact": {
+    "path": "/home/gsh/Code/Projects/go-im/.archify/sequence-conn-lifecycle-20261128-112700/conn-lifecycle.html",
+    "sha256": "4a1a8452975c95f6c6ecc3fc8c5fd8c728e182d77d25e5f30ca511e38947fe53",
+    "bytes": 942078
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "pass"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "/home/gsh/Code/Projects/go-im/.archify/sequence-conn-lifecycle-20261128-112700/conn-lifecycle.finalize.json",
+    "summaryReceipt": "/home/gsh/Code/Projects/go-im/.archify/sequence-conn-lifecycle-20261128-112700/conn-lifecycle.finalize-summary.json",
+    "browserCheckReceipt": "/home/gsh/Code/Projects/go-im/.archify/sequence-conn-lifecycle-20261128-112700/conn-lifecycle.browser-check.json"
+  },
+  "repositoryReferences": {
+    "status": "verified",
+    "revision": "7eb9ee74ebd822f92270a569bd9242a90ffe7d56",
+    "count": 9
+  },
+  "update": {
+    "status": "current",
+    "installedVersion": "3.3.2",
+    "availableVersion": "3.3.2",
+    "releaseNotes": null,
+    "checkedAt": "2026-11-28T03:17:52.874Z",
+    "source": "cache",
+    "noticeRequired": false,
+    "noticeText": null
+  },
+  "visualReview": "not-requested",
+  "durationMs": 2043,
+  "browserCheck": {
+    "requested": true,
+    "ran": true
+  }
+}

@@ -34,14 +34,16 @@ func (r *RedisRegistry) Register(ctx context.Context, nodeID, addr string) error
 	return r.rdb.Set(ctx, r.nodeKey(nodeID), addr, r.ttl).Err()
 }
 
-func (r *RedisRegistry) StartHeartbeat(ctx context.Context, nodeID, addr string) {
+func (r *RedisRegistry) StartHeartbeat(ctx context.Context, nodeID, addr string) <-chan struct{} {
 	interval := r.ttl / 3
 	if interval < time.Second {
 		interval = time.Second
 	}
 
-	ticker := time.NewTicker(interval)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -54,6 +56,7 @@ func (r *RedisRegistry) StartHeartbeat(ctx context.Context, nodeID, addr string)
 			}
 		}
 	}()
+	return done
 }
 
 func (r *RedisRegistry) Unregister(ctx context.Context, nodeID string) error {

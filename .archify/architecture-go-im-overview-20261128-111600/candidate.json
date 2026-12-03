@@ -1,0 +1,193 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "go-im 分布式即时通信系统架构总览",
+    "locale": "zh-CN",
+    "output": ".archify/architecture-go-im-overview-20261128-111600/go-im-overview.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:shannonkwan86/go-im.git",
+      "revision": "7eb9ee74ebd822f92270a569bd9242a90ffe7d56",
+      "link_mode": "local-only"
+    },
+    "views": [
+      {
+        "id": "conn-lifecycle",
+        "label": "1. 鉴权与连接控制",
+        "focus": ["client", "gw_server", "gw_hub", "redis_session", "redis_registry"],
+        "note": "HMAC 鉴权升级 WebSocket，Hub 维护单写协程与本地踢人，Redis 维护会话映射与节点 TTL 租约。"
+      },
+      {
+        "id": "chat-persist",
+        "label": "2. 幂等落库与路由",
+        "focus": ["client", "gw_hub", "msg_svc", "mysql", "redis_session", "redis_registry"],
+        "note": "消息先按 uk_msg_id 幂等写入 MySQL，再查会话与节点存活决定本地直推、跨实例转发或离线降级。"
+      },
+      {
+        "id": "cross-gw-stream",
+        "label": "3. Stream 跨网关投递",
+        "focus": ["msg_svc", "redis_stream", "gw_hub", "client"],
+        "note": "目标在远端网关时 XADD 写入对应节点 Stream；消费组先恢复历史 Pending 再读新消息，超时 XAUTOCLAIM 重试 3 次后降级。"
+      },
+      {
+        "id": "offline-metrics",
+        "label": "4. 离线补拉与监控",
+        "focus": ["client", "gw_hub", "msg_svc", "mysql", "prometheus", "gw_server"],
+        "note": "重连发 sync 按 last_seq 增量拉取单聊与群聊离线消息；Prometheus 每 5s 拉取双网关 /metrics。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "WebSocket 客户端",
+      "sublabel": "浏览器 / 测试端",
+      "explanation": "通过 /ws 建立长连接，发送 chat、sync、ping 帧并接收 ack、chat、kick、pong 帧；本地记录最新 seq 用于断线重连补拉。",
+      "sources": [
+        { "path": "web/index.html", "line": 36, "end_line": 78, "label": "WebSocket 测试页" },
+        { "path": "internal/protocol/packet.go", "line": 6, "end_line": 29, "label": "协议帧定义" }
+      ]
+    },
+    {
+      "id": "gw_server",
+      "type": "security",
+      "label": "Gateway 接入层",
+      "sublabel": "Gin /ws · /metrics",
+      "tag": "HMAC-SHA256",
+      "explanation": "负责 HTTP 路由、可选 AUTH_SECRET 的 HMAC-SHA256 签名校验（关闭 query 日志防泄露）、WebSocket 升级，并暴露 /healthz 与 /metrics。",
+      "sources": [
+        { "path": "internal/gateway/server.go", "line": 32, "end_line": 96, "label": "路由与鉴权升级" }
+      ]
+    },
+    {
+      "id": "gw_hub",
+      "type": "backend",
+      "label": "Hub 与单写协程",
+      "sublabel": "sendCh · writePump",
+      "tag": "单写保序",
+      "explanation": "每个连接独立缓冲队列 sendCh(256) 与唯一 writePump 写协程，避免并发写竞争与乱序；队列满背压丢弃；通过 kickCh 先发 kick 帧再关旧连接；Unregister 指针比对防误删。",
+      "sources": [
+        { "path": "internal/gateway/client.go", "line": 55, "end_line": 120, "label": "单写协程与背压" },
+        { "path": "internal/gateway/hub.go", "line": 37, "end_line": 105, "label": "连接注册与踢人" }
+      ]
+    },
+    {
+      "id": "msg_svc",
+      "type": "backend",
+      "label": "Message 核心服务",
+      "sublabel": "单聊 · 群聊 · 补拉",
+      "explanation": "先写 MySQL 幂等落库再路由：单聊直推或转发；群聊校验 group_members 后按成员扇出；离线或异常自动降级，重连时按 last_seq 批量补拉。",
+      "sources": [
+        { "path": "internal/message/service.go", "line": 53, "end_line": 186, "label": "路由与群聊扇出" }
+      ]
+    },
+    {
+      "id": "redis_session",
+      "type": "database",
+      "label": "Redis Session",
+      "sublabel": "im:session:{uid}",
+      "tag": "Lua CAS",
+      "explanation": "维护在线用户到网关节点 ID 的映射及 TTL；心跳续期刷新；断线 Unbind 通过 Lua 脚本比对值一致才删除，避免旧连接延迟断开误删新重连会话。",
+      "sources": [
+        { "path": "internal/session/redis_session.go", "line": 14, "end_line": 60, "label": "会话映射与 Lua CAS" }
+      ]
+    },
+    {
+      "id": "redis_registry",
+      "type": "cloud",
+      "label": "Redis Registry",
+      "sublabel": "im:node:{id}",
+      "tag": "TTL 心跳摘除",
+      "explanation": "网关启动注册节点并每 TTL/3(5s) 续约 15s 租约；节点宕机后键自动过期摘除，路由层校验节点不存活时直接降级离线。",
+      "sources": [
+        { "path": "internal/registry/redis_registry.go", "line": 33, "end_line": 65, "label": "节点注册与续约" }
+      ]
+    },
+    {
+      "id": "redis_stream",
+      "type": "messagebus",
+      "label": "Redis Stream",
+      "sublabel": "im:stream:gw:{id}",
+      "tag": "ACK + Pending",
+      "explanation": "按目标网关分流承载跨实例消息与踢人事件；消费组重启先读 0 恢复 Pending 再读 >；每 5s XAUTOCLAIM 超时重试，离线或超 3 次直接 XACK 降级。",
+      "sources": [
+        { "path": "internal/message/stream.go", "line": 46, "end_line": 166, "label": "Stream 生产与消费" },
+        { "path": "cmd/server/main.go", "line": 66, "end_line": 91, "label": "踢人二次校验与投递" }
+      ]
+    },
+    {
+      "id": "mysql",
+      "type": "database",
+      "label": "MySQL 8.0",
+      "sublabel": "messages · groups",
+      "tag": "uk_msg_id 幂等",
+      "explanation": "messages 表以 msg_id 唯一索引 + ON CONFLICT DO NOTHING 实现服务端幂等；group_members 预置群成员；支持单条 SQL 联合拉取单聊与群聊离线消息。",
+      "sources": [
+        { "path": "internal/message/mysql_store.go", "line": 21, "end_line": 67, "label": "幂等落库与离线查询" },
+        { "path": "deploy/init.sql", "line": 7, "end_line": 31, "label": "表结构与群成员" }
+      ]
+    },
+    {
+      "id": "prometheus",
+      "type": "cloud",
+      "label": "Prometheus",
+      "sublabel": "5s Pull :9090",
+      "explanation": "每 5 秒拉取 gateway-1:8081 与 gateway-2:8082 的 /metrics，监控在线连接数、各状态消息吞吐、Stream 消费结果与投递耗时分布。",
+      "sources": [
+        { "path": "deploy/prometheus.yml", "line": 1, "end_line": 9, "label": "抓取配置" },
+        { "path": "internal/metrics/metrics.go", "line": 8, "end_line": 36, "label": "指标定义" }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Gateway 网关实例 (gw-1 :8081 / gw-2 :8082)",
+      "wraps": ["gw_server", "gw_hub", "msg_svc"]
+    }
+  ],
+  "connections": [
+    { "id": "client-ws", "from": "client", "to": "gw_server", "label": "WebSocket + HMAC", "variant": "emphasis" },
+    { "id": "server-to-hub", "from": "gw_server", "to": "gw_hub", "label": "注册长连接" },
+    { "id": "hub-to-msg", "from": "gw_hub", "to": "msg_svc", "label": "chat / sync" },
+    { "id": "hub-session", "from": "gw_hub", "to": "redis_session", "label": "Bind / Lua Unbind" },
+    { "id": "hub-kick-stream", "from": "gw_hub", "to": "redis_stream", "label": "跨节点 kick", "variant": "security" },
+    { "id": "msg-mysql", "from": "msg_svc", "to": "mysql", "label": "幂等写 / 离线拉取", "variant": "emphasis" },
+    { "id": "msg-session", "from": "msg_svc", "to": "redis_session", "label": "查目标网关" },
+    { "id": "msg-registry", "from": "msg_svc", "to": "redis_registry", "label": "校验节点存活" },
+    { "id": "msg-stream", "from": "msg_svc", "to": "redis_stream", "label": "XADD 跨实例转发", "variant": "dashed" },
+    { "id": "stream-to-hub", "from": "redis_stream", "to": "gw_hub", "label": "XREADGROUP / ACK", "variant": "dashed" },
+    { "id": "prom-scrape", "from": "prometheus", "to": "gw_server", "label": "Pull /metrics", "variant": "dashed" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "连接与并发控制",
+      "items": [
+        "单写协程 writePump + 独立缓冲 sendCh(256) 消除并发写竞争与乱序",
+        "Lua CAS 安全清理会话 + 跨节点踢人二次校验防重连竞态"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "可靠投递与幂等",
+      "items": [
+        "先按 uk_msg_id 幂等落库 MySQL 再路由，重复重发只回原 seq",
+        "Redis Stream 消费组重启先恢复 Pending，XAUTOCLAIM 超时重试 3 次后降级离线"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "高可用与可观测",
+      "items": [
+        "15s TTL 节点心跳自动摘除故障网关，Redis 不可用时自动降级落库",
+        "Prometheus 采集在线数、消息状态计数、Stream 重试与投递延迟"
+      ]
+    }
+  ]
+}

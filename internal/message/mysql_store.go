@@ -2,10 +2,11 @@ package message
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	mysqlDriver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // MySQLStore implements Store backed by MySQL via GORM.
@@ -17,31 +18,75 @@ func NewMySQLStore(db *gorm.DB) *MySQLStore {
 	return &MySQLStore{db: db}
 }
 
-// AutoMigrate ensures the message and group membership tables exist during local development.
-func (s *MySQLStore) AutoMigrate() error {
-	return s.db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci").
-		AutoMigrate(&Message{}, &GroupMember{})
+const identifierCollation = "utf8mb4_0900_bin"
+
+// ErrMessageIDConflict indicates that a message ID belongs to a different submission.
+var ErrMessageIDConflict = errors.New("message ID conflict")
+
+// AutoMigrate creates missing tables and upgrades identifier columns in existing databases.
+func (s *MySQLStore) AutoMigrate(ctx context.Context) error {
+	db := s.db.WithContext(ctx)
+	if err := db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE="+identifierCollation).
+		AutoMigrate(&Message{}, &GroupMember{}); err != nil {
+		return err
+	}
+	// GORM's type comparison does not detect collation changes on existing columns.
+	for _, table := range []struct {
+		name    string
+		columns []string
+		ddl     string
+	}{
+		{
+			name: "messages", columns: []string{"msg_id", "from_user_id", "to_user_id", "group_id"},
+			ddl: "ALTER TABLE messages DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin, " +
+				"MODIFY msg_id VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL, " +
+				"MODIFY from_user_id VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL, " +
+				"MODIFY to_user_id VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL, " +
+				"MODIFY group_id VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL DEFAULT ''",
+		},
+		{
+			name: "group_members", columns: []string{"group_id", "user_id"},
+			ddl: "ALTER TABLE group_members DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin, " +
+				"MODIFY group_id VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL, " +
+				"MODIFY user_id VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL",
+		},
+	} {
+		var matching int
+		if err := db.Raw(`SELECT COUNT(*) FROM information_schema.COLUMNS
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME IN (?) AND COLLATION_NAME = ?`,
+			table.name, table.columns, identifierCollation).Scan(&matching).Error; err != nil {
+			return err
+		}
+		if matching != len(table.columns) {
+			if err := db.Exec(table.ddl).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *MySQLStore) SaveIdempotent(ctx context.Context, msg *Message) (bool, error) {
-	tx := s.db.WithContext(ctx).
-		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "msg_id"}},
-			DoNothing: true,
-		}).
-		Create(msg)
-	if tx.Error != nil {
-		return false, fmt.Errorf("save message: %w", tx.Error)
+	db := s.db.WithContext(ctx)
+	err := db.Create(msg).Error
+	if err == nil {
+		return true, nil
 	}
-	if tx.RowsAffected == 0 {
-		// Duplicate msg_id: fetch existing row so caller still has its Seq ID.
-		var existing Message
-		if err := s.db.WithContext(ctx).Where("msg_id = ?", msg.MsgID).First(&existing).Error; err == nil {
-			msg.ID = existing.ID
-		}
-		return false, nil
+	var duplicate *mysqlDriver.MySQLError
+	if !errors.As(err, &duplicate) || duplicate.Number != 1062 {
+		return false, fmt.Errorf("save message: %w", err)
 	}
-	return true, nil
+
+	var existing Message
+	if err := db.Where("msg_id = ?", msg.MsgID).First(&existing).Error; err != nil {
+		return false, fmt.Errorf("lookup duplicate message: %w", err)
+	}
+	if existing.FromUserID != msg.FromUserID || existing.ChatType != msg.ChatType ||
+		existing.ToUserID != msg.ToUserID || existing.GroupID != msg.GroupID || existing.Content != msg.Content {
+		return false, ErrMessageIDConflict
+	}
+	*msg = existing
+	return false, nil
 }
 
 func (s *MySQLStore) ListOfflineMessages(ctx context.Context, userID string, afterSeq uint64, limit int) ([]Message, error) {

@@ -24,10 +24,6 @@ var ErrRecipientOffline = errors.New("recipient offline")
 type StreamTransport interface {
 	// PublishToGateway enqueues a packet into targetNodeID's Redis Stream (XADD).
 	PublishToGateway(ctx context.Context, targetNodeID string, pkt protocol.Packet) error
-
-	// StartConsumer runs the consumer group loop for this gateway's stream.
-	// The callback returns nil when the packet is accepted into the local send queue.
-	StartConsumer(ctx context.Context, nodeID string, onMessage func(ctx context.Context, pkt protocol.Packet) error) error
 }
 
 // RedisStreamTransport is the Redis Stream implementation of StreamTransport.
@@ -58,7 +54,8 @@ func (t *RedisStreamTransport) PublishToGateway(ctx context.Context, targetNodeI
 	}).Err()
 }
 
-func (t *RedisStreamTransport) StartConsumer(ctx context.Context, nodeID string, onMessage func(context.Context, protocol.Packet) error) error {
+// StartConsumer launches the consumer loop and returns a channel closed when it stops.
+func (t *RedisStreamTransport) StartConsumer(ctx context.Context, nodeID string, onMessage func(context.Context, protocol.Packet) error) (<-chan struct{}, error) {
 	const (
 		group         = "gw-group"
 		batchSize     = 32
@@ -67,14 +64,19 @@ func (t *RedisStreamTransport) StartConsumer(ctx context.Context, nodeID string,
 	)
 	key := StreamKeyForNode(nodeID)
 	if err := t.rdb.XGroupCreateMkStream(ctx, key, group, "0").Err(); err != nil && !redis.HasErrorPrefix(err, "BUSYGROUP") {
-		return fmt.Errorf("create consumer group for %s: %w", key, err)
+		return nil, fmt.Errorf("create consumer group for %s: %w", key, err)
 	}
 
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(retryInterval)
 		defer ticker.Stop()
 		retries := make(map[string]int)
 		process := func(entry redis.XMessage, retry bool) {
+			if ctx.Err() != nil {
+				return
+			}
 			if retry {
 				metrics.StreamConsumeTotal.WithLabelValues("retry").Inc()
 			}
@@ -163,5 +165,5 @@ func (t *RedisStreamTransport) StartConsumer(ctx context.Context, nodeID string,
 			}
 		}
 	}()
-	return nil
+	return done, nil
 }

@@ -1,0 +1,217 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "go-im 链路一：长连接生命周期、跨网关踢人与安全清理",
+    "locale": "zh-CN",
+    "output": ".archify/sequence-conn-lifecycle-20261128-112700/conn-lifecycle.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:shannonkwan86/go-im.git",
+      "revision": "7eb9ee74ebd822f92270a569bd9242a90ffe7d56",
+      "link_mode": "local-only"
+    }
+  },
+  "participants": [
+    {
+      "id": "client_new",
+      "type": "external",
+      "label": "新客户端",
+      "sublabel": "alice @ gw-1",
+      "sources": [
+        { "path": "web/index.html", "line": 36, "end_line": 50, "label": "发起 WS 连接" }
+      ]
+    },
+    {
+      "id": "gw1",
+      "type": "security",
+      "label": "新网关 gw-1",
+      "sublabel": "Server · Hub · Client",
+      "explanation": "完成 HMAC 鉴权与 WS 升级，启动 readPump + 唯一 writePump，绑定 Redis 会话并在检测到 prevNode 时触发跨网关踢人。",
+      "sources": [
+        { "path": "internal/gateway/server.go", "line": 67, "end_line": 96, "label": "鉴权与升级" },
+        { "path": "internal/gateway/hub.go", "line": 37, "end_line": 69, "label": "注册与跨机踢人" },
+        { "path": "internal/gateway/client.go", "line": 109, "end_line": 152, "label": "单写协程与心跳" }
+      ]
+    },
+    {
+      "id": "redis_sess",
+      "type": "database",
+      "label": "Redis Session",
+      "sublabel": "im:session:alice",
+      "explanation": "维护用户所在网关映射与 60s TTL；Unbind 使用 Lua CAS 脚本保证仅当值等于当前节点时才删除。",
+      "sources": [
+        { "path": "internal/session/redis_session.go", "line": 14, "end_line": 60, "label": "Bind 与 Lua CAS" }
+      ]
+    },
+    {
+      "id": "redis_stream",
+      "type": "messagebus",
+      "label": "Redis Stream",
+      "sublabel": "im:stream:gw:gw-2",
+      "explanation": "承载发往 gw-2 的跨节点 TypeKick 控制帧，由 gw-2 消费组可靠消费并 XACK。",
+      "sources": [
+        { "path": "internal/message/stream.go", "line": 46, "end_line": 106, "label": "XADD 与消费确认" }
+      ]
+    },
+    {
+      "id": "gw2",
+      "type": "backend",
+      "label": "旧网关 gw-2",
+      "sublabel": "Consumer · Hub",
+      "explanation": "消费 TypeKick 前二次查询 Redis 确认路由已迁走才踢人；断线清理先比对本地指针再执行 Lua CAS Unbind。",
+      "sources": [
+        { "path": "cmd/server/main.go", "line": 72, "end_line": 82, "label": "踢人二次校验" },
+        { "path": "internal/gateway/hub.go", "line": 72, "end_line": 105, "label": "KickLocalUser 与 Unregister" }
+      ]
+    },
+    {
+      "id": "client_old",
+      "type": "external",
+      "label": "旧客户端",
+      "sublabel": "alice @ gw-2",
+      "sources": [
+        { "path": "internal/gateway/client.go", "line": 55, "end_line": 64, "label": "kickCh 优雅踢人" }
+      ]
+    }
+  ],
+  "segments": [
+    { "from": 150, "to": 328, "label": "1. 鉴权升级与会话绑定" },
+    { "from": 343, "to": 543, "label": "2. 跨网关重复登录踢人" },
+    { "from": 558, "to": 673, "label": "3. 心跳保活与续期" },
+    { "from": 688, "to": 825, "label": "4. 安全断线清理 (Lua CAS)" }
+  ],
+  "messages": [
+    {
+      "id": "ws-handshake",
+      "from": "client_new",
+      "to": "gw1",
+      "y": 175,
+      "label": "GET /ws?uid=alice&sig",
+      "variant": "security",
+      "note": "可选 HMAC-SHA256 校验，SkipQueryString 防日志泄露"
+    },
+    {
+      "id": "session-bind",
+      "from": "gw1",
+      "to": "redis_sess",
+      "y": 240,
+      "label": "Bind(alice, gw-1)",
+      "variant": "emphasis",
+      "note": "启动 readPump + 唯一 writePump (sendCh / kickCh)"
+    },
+    {
+      "id": "session-prev",
+      "from": "redis_sess",
+      "to": "gw1",
+      "y": 313,
+      "label": "返回 prevNode = gw-2",
+      "variant": "return"
+    },
+    {
+      "id": "kick-xadd",
+      "from": "gw1",
+      "to": "redis_stream",
+      "y": 368,
+      "label": "XADD TypeKick(to=alice)",
+      "variant": "security"
+    },
+    {
+      "id": "kick-consume",
+      "from": "redis_stream",
+      "to": "gw2",
+      "y": 403,
+      "label": "XREADGROUP 消费 kick",
+      "variant": "dashed"
+    },
+    {
+      "id": "kick-recheck",
+      "from": "gw2",
+      "to": "redis_sess",
+      "y": 438,
+      "label": "二次查 GetUserGateway",
+      "variant": "default",
+      "note": "确认路由 != gw-2 才踢，防延迟消息误杀重连"
+    },
+    {
+      "id": "kick-write",
+      "from": "gw2",
+      "to": "client_old",
+      "y": 508,
+      "label": "kickCh 写 kick 帧并关连接",
+      "variant": "security"
+    },
+    {
+      "id": "ws-ping",
+      "from": "gw1",
+      "to": "client_new",
+      "y": 583,
+      "label": "Ping (每 25s)",
+      "variant": "dashed"
+    },
+    {
+      "id": "ws-pong",
+      "from": "client_new",
+      "to": "gw1",
+      "y": 618,
+      "label": "Pong (续 ReadDeadline 60s)",
+      "variant": "return"
+    },
+    {
+      "id": "session-refresh",
+      "from": "gw1",
+      "to": "redis_sess",
+      "y": 653,
+      "label": "Refresh TTL (60s)",
+      "variant": "dashed"
+    },
+    {
+      "id": "old-close",
+      "from": "client_old",
+      "to": "gw2",
+      "y": 713,
+      "label": "连接关闭 / 读超时退出",
+      "variant": "dashed"
+    },
+    {
+      "id": "lua-unbind",
+      "from": "gw2",
+      "to": "redis_sess",
+      "y": 748,
+      "label": "Lua CAS Unbind(alice, gw-2)",
+      "variant": "emphasis",
+      "note": "先比对本地指针，再 Lua 原子判断 GET==gw-2 才 DEL"
+    },
+    {
+      "id": "lua-noop",
+      "from": "redis_sess",
+      "to": "gw2",
+      "y": 810,
+      "label": "当前值是 gw-1，返回 0 不误删",
+      "variant": "return"
+    }
+  ],
+  "activations": [
+    { "participant": "gw1", "from": 175, "to": 373, "type": "security" },
+    { "participant": "gw2", "from": 403, "to": 513, "type": "backend" },
+    { "participant": "gw2", "from": 713, "to": 815, "type": "backend" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "单写协程与背压",
+      "items": [
+        "每连接固定 readPump + 唯一 writePump，规避 gorilla/websocket 并发写竞争",
+        "sendCh(256) 满时非阻塞丢弃，kickCh 保证先发完 kick 帧再 Close"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "两处防竞态设计",
+      "items": [
+        "跨节点踢人前二次查 Redis，防止延迟到达的 kick 误杀已重连的新连接",
+        "断线清理先比对本地 Client 指针，再通过 Lua CAS 防止旧节点误删新节点路由"
+      ]
+    }
+  ]
+}

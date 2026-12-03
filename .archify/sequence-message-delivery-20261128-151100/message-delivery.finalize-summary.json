@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "sequence",
+  "quality": "showcase",
+  "specification": {
+    "path": "/home/gsh/Code/Projects/go-im/.archify/sequence-message-delivery-20261128-151100/candidate.json",
+    "sha256": "0464a07be0bcbfad9d150cabda54d2b2c8f6e0a858fb46f4411ff141951fd5b2",
+    "bytes": 7194
+  },
+  "artifact": {
+    "path": "/home/gsh/Code/Projects/go-im/.archify/sequence-message-delivery-20261128-151100/message-delivery.html",
+    "sha256": "2d4865b508a77a022a79edae3c8136c79344ed96b17c31f79249b5586a3a2b00",
+    "bytes": 941947
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "pass"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "/home/gsh/Code/Projects/go-im/.archify/sequence-message-delivery-20261128-151100/message-delivery.finalize.json",
+    "summaryReceipt": "/home/gsh/Code/Projects/go-im/.archify/sequence-message-delivery-20261128-151100/message-delivery.finalize-summary.json",
+    "browserCheckReceipt": "/home/gsh/Code/Projects/go-im/.archify/sequence-message-delivery-20261128-151100/message-delivery.browser-check.json"
+  },
+  "repositoryReferences": {
+    "status": "verified",
+    "revision": "7eb9ee74ebd822f92270a569bd9242a90ffe7d56",
+    "count": 9
+  },
+  "update": {
+    "status": "current",
+    "installedVersion": "3.3.2",
+    "availableVersion": "3.3.2",
+    "releaseNotes": null,
+    "checkedAt": "2026-11-28T03:17:52.874Z",
+    "source": "cache",
+    "noticeRequired": false,
+    "noticeText": null
+  },
+  "visualReview": "not-requested",
+  "durationMs": 1915,
+  "browserCheck": {
+    "requested": true,
+    "ran": true
+  }
+}

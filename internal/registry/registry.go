@@ -7,8 +7,8 @@ type Registry interface {
 	// Register registers this gateway node with a TTL lease.
 	Register(ctx context.Context, nodeID, addr string) error
 
-	// StartHeartbeat periodically renews the node lease until ctx is cancelled.
-	StartHeartbeat(ctx context.Context, nodeID, addr string)
+	// StartHeartbeat periodically renews the node lease until ctx is cancelled and returns a completion channel.
+	StartHeartbeat(ctx context.Context, nodeID, addr string) <-chan struct{}
 
 	// Unregister explicitly removes the node on graceful shutdown.
 	Unregister(ctx context.Context, nodeID string) error

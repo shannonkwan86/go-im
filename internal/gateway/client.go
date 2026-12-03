@@ -3,13 +3,17 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"sync"
 	"time"
 
+	"go-im/config"
+	"go-im/internal/message"
 	"go-im/internal/metrics"
 	"go-im/internal/protocol"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -30,10 +34,14 @@ type PacketHandler interface {
 // A single writePump goroutine handles outbound packets,
 // eliminating concurrent write races and preserving strict FIFO message ordering.
 type Client struct {
-	UserID  string
-	conn    *websocket.Conn
-	hub     *Hub
-	handler PacketHandler
+	UserID           string
+	connID           string
+	operationTimeout time.Duration
+	pingPeriod       time.Duration
+	unregistering    bool // guarded by the hub mutex
+	conn             *websocket.Conn
+	hub              *Hub
+	handler          PacketHandler
 
 	sendCh    chan []byte
 	kickCh    chan protocol.Packet
@@ -46,13 +54,16 @@ func NewClient(userID string, conn *websocket.Conn, hub *Hub, handler PacketHand
 		sendBufSize = 256
 	}
 	return &Client{
-		UserID:  userID,
-		conn:    conn,
-		hub:     hub,
-		handler: handler,
-		sendCh:  make(chan []byte, sendBufSize),
-		kickCh:  make(chan protocol.Packet, 1),
-		done:    make(chan struct{}),
+		UserID:           userID,
+		connID:           uuid.NewString(),
+		operationTimeout: config.DefaultOperationTimeout,
+		pingPeriod:       pingPeriod,
+		conn:             conn,
+		hub:              hub,
+		handler:          handler,
+		sendCh:           make(chan []byte, sendBufSize),
+		kickCh:           make(chan protocol.Packet, 1),
+		done:             make(chan struct{}),
 	}
 }
 
@@ -95,19 +106,34 @@ func (c *Client) Enqueue(pkt protocol.Packet) bool {
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		close(c.done)
-		_ = c.conn.Close()
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
 	})
 }
 
 // Start launches the single-writer goroutine and blocks on the reader loop.
 func (c *Client) Start(ctx context.Context) {
-	go c.writePump()
+	ctx, cancel := context.WithCancel(ctx)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		defer cancel()
+		c.writePump()
+	}()
+	defer func() {
+		c.Close()
+		<-writerDone
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), c.operationTimeout)
+		defer cancelCleanup()
+		c.hub.Unregister(cleanupCtx, c)
+	}()
 	c.readPump(ctx)
 }
 
 // writePump is the ONLY goroutine allowed to write to c.conn.
 func (c *Client) writePump() {
-	ticker := time.NewTicker(pingPeriod)
+	ticker := time.NewTicker(c.pingPeriod)
 	defer func() {
 		ticker.Stop()
 		c.Close()
@@ -138,16 +164,13 @@ func (c *Client) writePump() {
 
 // readPump reads incoming JSON frames from the WebSocket and dispatches them.
 func (c *Client) readPump(ctx context.Context) {
-	defer func() {
-		c.hub.Unregister(context.Background(), c)
-		c.Close()
-	}()
-
 	c.conn.SetReadLimit(maxMessageSize)
 	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	c.conn.SetPongHandler(func(string) error {
 		_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
-		c.hub.RefreshSession(context.Background(), c.UserID)
+		renewCtx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+		defer cancel()
+		c.hub.RefreshSession(renewCtx, c)
 		return nil
 	})
 
@@ -164,7 +187,7 @@ func (c *Client) readPump(ctx context.Context) {
 		if err := json.Unmarshal(payload, &pkt); err != nil {
 			c.Enqueue(protocol.Packet{
 				Type:  protocol.TypeError,
-				Error: "invalid json packet",
+				Error: "invalid_packet",
 			})
 			continue
 		}
@@ -174,9 +197,11 @@ func (c *Client) readPump(ctx context.Context) {
 }
 
 func (c *Client) handlePacket(ctx context.Context, pkt protocol.Packet) {
+	ctx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	defer cancel()
 	switch pkt.Type {
 	case protocol.TypePing:
-		c.hub.RefreshSession(ctx, c.UserID)
+		c.hub.RefreshSession(ctx, c)
 		c.Enqueue(protocol.Packet{
 			Type:      protocol.TypePong,
 			Timestamp: time.Now().UnixMilli(),
@@ -185,10 +210,14 @@ func (c *Client) handlePacket(ctx context.Context, pkt protocol.Packet) {
 	case protocol.TypeChat:
 		ack, err := c.handler.HandleChat(ctx, c.UserID, pkt)
 		if err != nil {
+			code := "chat_failed"
+			if errors.Is(err, message.ErrMessageIDConflict) {
+				code = "message_conflict"
+			}
 			c.Enqueue(protocol.Packet{
 				Type:  protocol.TypeError,
 				MsgID: pkt.MsgID,
-				Error: err.Error(),
+				Error: code,
 			})
 			return
 		}
@@ -199,18 +228,21 @@ func (c *Client) handlePacket(ctx context.Context, pkt protocol.Packet) {
 		if err != nil {
 			c.Enqueue(protocol.Packet{
 				Type:  protocol.TypeError,
-				Error: "sync failed: " + err.Error(),
+				Error: "sync_failed",
 			})
 			return
 		}
 		for _, m := range msgs {
-			c.Enqueue(m)
+			m.History = true
+			if !c.Enqueue(m) {
+				break
+			}
 		}
 
 	default:
 		c.Enqueue(protocol.Packet{
 			Type:  protocol.TypeError,
-			Error: "unsupported packet type: " + string(pkt.Type),
+			Error: "unsupported_packet_type",
 		})
 	}
 }

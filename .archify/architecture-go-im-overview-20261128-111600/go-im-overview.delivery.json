@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "f4efd30d-74d8-4d2e-ae26-1306dccc0fa0",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/home/gsh/Code/Projects/go-im/.archify/architecture-go-im-overview-20261128-111600/candidate.json",
+  "output": "/home/gsh/Code/Projects/go-im/.archify/architecture-go-im-overview-20261128-111600/go-im-overview.html",
+  "specification": {
+    "sha256": "b40f707afd0ac4e5d5756102fd11251917694fb635cf71381a89336b92dfe03e",
+    "bytes": 9067
+  },
+  "artifact": {
+    "sha256": "2250bf78d34e34cfe2a25160a1d1e72abf601aba02b14438cbf33d7c97a29f74",
+    "bytes": 959900
+  }
+}

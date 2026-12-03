@@ -23,6 +23,7 @@ type Packet struct {
 	To        string     `json:"to,omitempty"`        // Target user ID (single chat)
 	GroupID   string     `json:"group_id,omitempty"`  // Target group ID
 	Content   string     `json:"content,omitempty"`   // Message body
+	History   bool       `json:"history,omitempty"`   // Marks a chat frame returned by offline sync
 	LastSeq   uint64     `json:"last_seq,omitempty"`  // Used by TypeSync to pull offline messages
 	Timestamp int64      `json:"timestamp,omitempty"` // Unix milliseconds
 	Error     string     `json:"error,omitempty"`     // Error description when Type == TypeError

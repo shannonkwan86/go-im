@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"net/http"
@@ -17,30 +18,39 @@ import (
 	"go-im/internal/registry"
 	"go-im/internal/session"
 
+	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func main() {
 	cfg := config.Load()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("[boot] invalid configuration: %v", err)
+	}
 	log.Printf("[boot] starting go-im gateway node=%s addr=%s", cfg.NodeID, cfg.HTTPAddr)
 
-	// 1. Connect to MySQL (GORM) and run AutoMigrate.
-	db, err := gorm.Open(mysql.Open(cfg.MySQLDSN), &gorm.Config{})
+	db, pool, err := openMySQL(cfg)
 	if err != nil {
-		log.Fatalf("[boot] connect mysql failed: %v", err)
+		log.Fatal("[boot] connect mysql failed: check the database settings and connectivity")
 	}
+	defer pool.Close()
 	msgStore := message.NewMySQLStore(db)
-	if err := msgStore.AutoMigrate(); err != nil {
-		log.Fatalf("[boot] mysql automigrate failed: %v", err)
+	migrationCtx, cancelMigration := context.WithTimeout(context.Background(), time.Minute)
+	err = msgStore.AutoMigrate(migrationCtx)
+	cancelMigration()
+	if err != nil {
+		log.Fatal("[boot] mysql migration failed: check the database schema and migration permissions")
 	}
 
-	// 2. Connect to Redis.
+	// Connect to Redis.
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     cfg.RedisAddr,
-		Password: cfg.RedisPass,
-		DB:       cfg.RedisDB,
+		Addr:                  cfg.RedisAddr,
+		Password:              cfg.RedisPass,
+		DB:                    cfg.RedisDB,
+		ContextTimeoutEnabled: true,
 	})
 	pingCtx, cancelPing := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := rdb.Ping(pingCtx).Err(); err != nil {
@@ -50,15 +60,18 @@ func main() {
 	cancelPing()
 	defer rdb.Close()
 
-	// 3. Initialize core modules: Registry, Session, StreamTransport, Hub, MessageService.
+	// Initialize core modules: Registry, Session, StreamTransport, Hub, MessageService.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	reg := registry.NewRedisRegistry(rdb, cfg.HeartbeatTTL)
-	if err := reg.Register(ctx, cfg.NodeID, cfg.HTTPAddr); err != nil {
+	registerCtx, cancelRegister := context.WithTimeout(ctx, cfg.OperationTimeout)
+	err = reg.Register(registerCtx, cfg.NodeID, cfg.HTTPAddr)
+	cancelRegister()
+	if err != nil {
 		log.Fatalf("[boot] register node failed: %v", err)
 	}
-	reg.StartHeartbeat(ctx, cfg.NodeID, cfg.HTTPAddr)
+	heartbeatDone := reg.StartHeartbeat(ctx, cfg.NodeID, cfg.HTTPAddr)
 
 	sessMgr := session.NewRedisManager(rdb, cfg.SessionTTL)
 	streamTransport := message.NewRedisStreamTransport(rdb)
@@ -69,7 +82,7 @@ func main() {
 	msgSvc := message.NewService(cfg.NodeID, msgStore, sessMgr, reg, streamTransport, hub)
 
 	// Start consuming packets addressed to this gateway.
-	if err := streamTransport.StartConsumer(ctx, cfg.NodeID, func(ctx context.Context, pkt protocol.Packet) error {
+	consumerDone, err := streamTransport.StartConsumer(ctx, cfg.NodeID, func(ctx context.Context, pkt protocol.Packet) error {
 		if pkt.Type == protocol.TypeKick {
 			node, err := sessMgr.GetUserGateway(ctx, pkt.To)
 			if err != nil {
@@ -88,41 +101,100 @@ func main() {
 			return errors.New("local send queue unavailable")
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		log.Fatalf("[boot] start stream consumer failed: %v", err)
 	}
 
-	// 4. Start HTTP / WebSocket server.
+	// Start HTTP and WebSocket serving.
 	gwServer := gateway.NewServer(cfg.NodeID, hub, msgSvc, cfg.SendBufSize)
-	gwServer.SetAuthSecret(cfg.AuthSecret)
+	gwServer.ConfigureWebSocket(cfg)
 	httpSrv := &http.Server{
-		Addr:    cfg.HTTPAddr,
-		Handler: gwServer.Handler(),
+		Addr:              cfg.HTTPAddr,
+		Handler:           gwServer.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		log.Printf("[boot] listening on %s (ws: /ws?uid=alice, metrics: /metrics, ui: /)", cfg.HTTPAddr)
+		log.Printf("[boot] listening on %s (ws: /ws, metrics: /metrics, ui: /)", cfg.HTTPAddr)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("[boot] http server error: %v", err)
 		}
 	}()
 
-	// 5. Graceful shutdown on SIGINT / SIGTERM.
+	// Graceful shutdown on SIGINT or SIGTERM.
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	log.Printf("[shutdown] stopping node=%s ...", cfg.NodeID)
+	log.Printf("[shutdown] stopping node=%s", cfg.NodeID)
+
+	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := httpSrv.Shutdown(httpCtx); err != nil {
+		log.Printf("[shutdown] http shutdown failed: %v", err)
+		_ = httpSrv.Close()
+	}
+	cancelHTTP()
+
+	wsCtx, cancelWS := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := hub.CloseAll(wsCtx); err != nil {
+		log.Printf("[shutdown] websocket shutdown failed: %v", err)
+	}
+	cancelWS()
+
 	cancel()
+	workersCtx, cancelWorkers := context.WithTimeout(context.Background(), 5*time.Second)
+	for _, done := range []<-chan struct{}{consumerDone, heartbeatDone} {
+		select {
+		case <-done:
+		case <-workersCtx.Done():
+			log.Printf("[shutdown] background task shutdown timed out")
+		}
+	}
+	cancelWorkers()
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
-
-	if err := reg.Unregister(shutdownCtx, cfg.NodeID); err != nil {
+	registryCtx, cancelRegistry := context.WithTimeout(context.Background(), min(cfg.OperationTimeout, 5*time.Second))
+	defer cancelRegistry()
+	if err := reg.Unregister(registryCtx, cfg.NodeID); err != nil {
 		log.Printf("[shutdown] unregister node failed: %v", err)
 	}
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("[shutdown] http shutdown failed: %v", err)
+}
+
+func openMySQL(cfg *config.Config) (*gorm.DB, *sql.DB, error) {
+	driverConfig := mysqlDriver.NewConfig()
+	if cfg.MySQLDSN != "" {
+		var err error
+		driverConfig, err = mysqlDriver.ParseDSN(cfg.MySQLDSN)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		driverConfig.User = cfg.MySQLUser
+		driverConfig.Passwd = cfg.MySQLPassword
+		driverConfig.Net = "tcp"
+		driverConfig.Addr = cfg.MySQLAddr
+		driverConfig.DBName = "go_im"
+		driverConfig.Params = map[string]string{"charset": "utf8mb4"}
 	}
-	log.Printf("[shutdown] done")
+	driverConfig.ParseTime = true
+	for _, timeout := range []*time.Duration{&driverConfig.Timeout, &driverConfig.ReadTimeout, &driverConfig.WriteTimeout} {
+		if *timeout == 0 {
+			*timeout = cfg.OperationTimeout
+		}
+	}
+	connector, err := mysqlDriver.NewConnector(driverConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	pool := sql.OpenDB(connector)
+	pool.SetMaxOpenConns(32)
+	pool.SetMaxIdleConns(8)
+	pool.SetConnMaxLifetime(5 * time.Minute)
+
+	db, err := gorm.Open(mysql.New(mysql.Config{Conn: pool}), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		_ = pool.Close()
+		return nil, nil, err
+	}
+	return db, pool, nil
 }

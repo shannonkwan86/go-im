@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "go-im 链路二+三：消息幂等落库、跨网关路由与 Redis Stream 可靠投递",
+    "locale": "zh-CN",
+    "output": ".archify/sequence-message-delivery-20261128-151100/message-delivery.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:shannonkwan86/go-im.git",
+      "revision": "7eb9ee74ebd822f92270a569bd9242a90ffe7d56",
+      "link_mode": "local-only"
+    }
+  },
+  "participants": [
+    {
+      "id": "sender",
+      "type": "external",
+      "label": "发送方 Alice",
+      "sublabel": "连在 gw-1",
+      "sources": [
+        { "path": "web/index.html", "line": 56, "end_line": 71, "label": "发送 chat 帧" }
+      ]
+    },
+    {
+      "id": "gw1_msg",
+      "type": "backend",
+      "label": "网关 gw-1",
+      "sublabel": "Message Service",
+      "explanation": "负责单聊与群聊入口：先幂等写入 MySQL，再按成员查询 Redis 路由与节点存活，决定本地直推、XADD 跨机转发或离线降级。",
+      "sources": [
+        { "path": "internal/message/service.go", "line": 53, "end_line": 186, "label": "HandleChat 与路由分发" }
+      ]
+    },
+    {
+      "id": "mysql",
+      "type": "database",
+      "label": "MySQL 8.0",
+      "sublabel": "messages · groups",
+      "explanation": "以 uk_msg_id 唯一索引 + ON CONFLICT DO NOTHING 实现幂等落库，自增 id 作为消息序号 seq，兜底所有离线与降级消息补拉。",
+      "sources": [
+        { "path": "internal/message/mysql_store.go", "line": 25, "end_line": 67, "label": "幂等写与离线补拉" },
+        { "path": "deploy/init.sql", "line": 7, "end_line": 31, "label": "表结构与群成员" }
+      ]
+    },
+    {
+      "id": "redis_route",
+      "type": "cloud",
+      "label": "Redis 路由/注册",
+      "sublabel": "session · node TTL",
+      "explanation": "im:session:{uid} 记录收件人所在网关，im:node:{id} 通过 15s TTL 与每 5s 心跳续约实现故障节点自动摘除。",
+      "sources": [
+        { "path": "internal/session/redis_session.go", "line": 57, "end_line": 63, "label": "查询目标网关" },
+        { "path": "internal/registry/redis_registry.go", "line": 33, "end_line": 71, "label": "节点心跳与存活校验" }
+      ]
+    },
+    {
+      "id": "redis_stream",
+      "type": "messagebus",
+      "label": "Redis Stream",
+      "sublabel": "im:stream:gw:gw-2",
+      "explanation": "每台网关独享一条 Stream 与消费组 gw-group，提供持久化、ACK 确认、Pending 列表与 XAUTOCLAIM 超时认领能力。",
+      "sources": [
+        { "path": "internal/message/stream.go", "line": 46, "end_line": 166, "label": "XADD/XREADGROUP/XAUTOCLAIM" }
+      ]
+    },
+    {
+      "id": "gw2_recv",
+      "type": "backend",
+      "label": "网关 gw-2 & Bob",
+      "sublabel": "Consumer · Hub",
+      "explanation": "消费 Stream 推入本地 sendCh；重启先读 0 恢复历史 Pending 再读 >；队列满留 PEL 重试最多 3 次，离线或超限立即 XACK 降级，重连走 sync 补拉。",
+      "sources": [
+        { "path": "cmd/server/main.go", "line": 72, "end_line": 91, "label": "消费回调与离线区分" },
+        { "path": "internal/message/service.go", "line": 189, "end_line": 208, "label": "PullOffline 补拉" }
+      ]
+    }
+  ],
+  "segments": [
+    { "from": 150, "to": 335, "label": "1. 幂等持久化与 ACK" },
+    { "from": 350, "to": 505, "label": "2. 寻址、节点存活校验与跨机转发" },
+    { "from": 520, "to": 718, "label": "3. Stream 消费、Pending 重试与降级" },
+    { "from": 733, "to": 850, "label": "4. 断线兜底：重连增量补拉" }
+  ],
+  "messages": [
+    {
+      "id": "send-chat",
+      "from": "sender",
+      "to": "gw1_msg",
+      "y": 175,
+      "label": "chat(msg_id, to=bob 或 group_id)",
+      "variant": "emphasis"
+    },
+    {
+      "id": "mysql-save",
+      "from": "gw1_msg",
+      "to": "mysql",
+      "y": 212,
+      "label": "SaveIdempotent(uk_msg_id)",
+      "variant": "emphasis",
+      "note": "ON CONFLICT DO NOTHING；重复 msg_id 直接查回原 seq 不再投递"
+    },
+    {
+      "id": "mysql-seq",
+      "from": "mysql",
+      "to": "gw1_msg",
+      "y": 285,
+      "label": "返回 seq=15 (inserted=true)",
+      "variant": "return"
+    },
+    {
+      "id": "sender-ack",
+      "from": "gw1_msg",
+      "to": "sender",
+      "y": 318,
+      "label": "回 ACK(msg_id, seq=15)",
+      "variant": "return"
+    },
+    {
+      "id": "route-lookup",
+      "from": "gw1_msg",
+      "to": "redis_route",
+      "y": 372,
+      "label": "查 im:session:bob + im:node:gw-2",
+      "variant": "default",
+      "note": "群聊先查 group_members 扇出并改写 pkt.To；节点过期则降级离线"
+    },
+    {
+      "id": "route-ok",
+      "from": "redis_route",
+      "to": "gw1_msg",
+      "y": 445,
+      "label": "在线且 gw-2 存活 (TTL 15s)",
+      "variant": "return"
+    },
+    {
+      "id": "stream-xadd",
+      "from": "gw1_msg",
+      "to": "redis_stream",
+      "y": 482,
+      "label": "XADD im:stream:gw:gw-2",
+      "variant": "dashed"
+    },
+    {
+      "id": "stream-read",
+      "from": "redis_stream",
+      "to": "gw2_recv",
+      "y": 545,
+      "label": "XREADGROUP 消费 (重启先读 0 再读 >)",
+      "variant": "dashed",
+      "note": "入队成功 -> XACK；Bob 已离线 -> 立即 XACK 降级离线"
+    },
+    {
+      "id": "stream-claim",
+      "from": "gw2_recv",
+      "to": "redis_stream",
+      "y": 618,
+      "label": "XAUTOCLAIM 认领超时 Pending (每 5s)",
+      "variant": "security",
+      "note": "sendCh 满留 PEL；重试超 3 次强制 XACK 降级防堆积"
+    },
+    {
+      "id": "stream-ack",
+      "from": "gw2_recv",
+      "to": "redis_stream",
+      "y": 692,
+      "label": "XACK 确认出队",
+      "variant": "return"
+    },
+    {
+      "id": "offline-sync",
+      "from": "gw2_recv",
+      "to": "mysql",
+      "y": 756,
+      "label": "Bob 重连 sync(last_seq=14)",
+      "variant": "emphasis",
+      "note": "单条 SQL 联合拉取单聊与所在群 id > last_seq 的增量消息"
+    },
+    {
+      "id": "offline-rows",
+      "from": "mysql",
+      "to": "gw2_recv",
+      "y": 828,
+      "label": "返回缺失消息 seq=15",
+      "variant": "return"
+    }
+  ],
+  "activations": [
+    { "participant": "gw1_msg", "from": 175, "to": 488, "type": "backend" },
+    { "participant": "gw2_recv", "from": 545, "to": 698, "type": "backend" }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "先落库再投递 = 幂等与不丢",
+      "items": [
+        "每条消息先写 MySQL (uk_msg_id 去重) 拿到全局自增 seq 再回 ACK",
+        "任何中途异常（节点宕机、队列满、Redis 闪断）都以 MySQL 兜底，重连 sync 补齐"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Stream 为什么不会死循环堆积",
+      "items": [
+        "区分“人离线”（直接 XACK 降级）与“队列暂满”（不 ACK 留 PEL，5s 后 XAUTOCLAIM 重试）",
+        "单循环串行读新消息与认领 Pending，重试超 3 次强制 XACK 降级"
+      ]
+    }
+  ]
+}

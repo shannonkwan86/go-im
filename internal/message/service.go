@@ -56,10 +56,11 @@ func (s *Service) HandleChat(ctx context.Context, fromUserID string, pkt protoco
 	if pkt.MsgID == "" {
 		pkt.MsgID = uuid.NewString()
 	}
-	if pkt.Timestamp == 0 {
-		pkt.Timestamp = time.Now().UnixMilli()
+	pkt = protocol.Packet{
+		Type: protocol.TypeChat, MsgID: pkt.MsgID, From: fromUserID,
+		To: pkt.To, GroupID: pkt.GroupID, Content: pkt.Content,
+		Timestamp: start.UTC().Truncate(time.Millisecond).UnixMilli(),
 	}
-	pkt.From = fromUserID
 
 	if pkt.GroupID != "" {
 		return s.handleGroupChat(ctx, pkt)
@@ -79,6 +80,7 @@ func (s *Service) handleSingleChat(ctx context.Context, pkt protocol.Packet) (pr
 		FromUserID: pkt.From,
 		ToUserID:   pkt.To,
 		Content:    pkt.Content,
+		CreatedAt:  time.UnixMilli(pkt.Timestamp).UTC(),
 	}
 	inserted, err := s.store.SaveIdempotent(ctx, msg)
 	if err != nil {
@@ -86,6 +88,7 @@ func (s *Service) handleSingleChat(ctx context.Context, pkt protocol.Packet) (pr
 		return protocol.Packet{}, err
 	}
 	pkt.Seq = msg.ID
+	pkt.Timestamp = msg.CreatedAt.UnixMilli()
 
 	// If duplicate retry, return ACK directly without re-delivering.
 	if !inserted {
@@ -94,7 +97,7 @@ func (s *Service) handleSingleChat(ctx context.Context, pkt protocol.Packet) (pr
 			Type:      protocol.TypeAck,
 			MsgID:     pkt.MsgID,
 			Seq:       pkt.Seq,
-			Timestamp: time.Now().UnixMilli(),
+			Timestamp: pkt.Timestamp,
 		}, nil
 	}
 
@@ -105,7 +108,7 @@ func (s *Service) handleSingleChat(ctx context.Context, pkt protocol.Packet) (pr
 		Type:      protocol.TypeAck,
 		MsgID:     pkt.MsgID,
 		Seq:       pkt.Seq,
-		Timestamp: time.Now().UnixMilli(),
+		Timestamp: pkt.Timestamp,
 	}, nil
 }
 
@@ -167,12 +170,14 @@ func (s *Service) handleGroupChat(ctx context.Context, pkt protocol.Packet) (pro
 	msg := &Message{
 		MsgID: pkt.MsgID, ChatType: ChatTypeGroup, GroupID: pkt.GroupID,
 		FromUserID: pkt.From, Content: pkt.Content,
+		CreatedAt: time.UnixMilli(pkt.Timestamp).UTC(),
 	}
 	inserted, err := s.store.SaveIdempotent(ctx, msg)
 	if err != nil {
 		return protocol.Packet{}, err
 	}
 	pkt.Seq = msg.ID
+	pkt.Timestamp = msg.CreatedAt.UnixMilli()
 	if inserted {
 		for _, memberID := range members {
 			if memberID != pkt.From {
@@ -182,7 +187,7 @@ func (s *Service) handleGroupChat(ctx context.Context, pkt protocol.Packet) (pro
 			}
 		}
 	}
-	return protocol.Packet{Type: protocol.TypeAck, MsgID: pkt.MsgID, Seq: pkt.Seq, Timestamp: time.Now().UnixMilli()}, nil
+	return protocol.Packet{Type: protocol.TypeAck, MsgID: pkt.MsgID, Seq: pkt.Seq, Timestamp: pkt.Timestamp}, nil
 }
 
 // PullOffline fetches persisted messages for userID with ID > lastSeq.

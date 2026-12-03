@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "048afa0d-9d72-427c-96cf-4d61f4978c85",
+  "status": "current",
+  "command": "deliver",
+  "type": "sequence",
+  "input": "/home/gsh/Code/Projects/go-im/.archify/sequence-conn-lifecycle-20261128-112700/candidate.json",
+  "output": "/home/gsh/Code/Projects/go-im/.archify/sequence-conn-lifecycle-20261128-112700/conn-lifecycle.html",
+  "specification": {
+    "sha256": "9e17edd8ac70f21bc44283cf77e110555be4a55b0f98136d96676d44d916bb22",
+    "bytes": 6757
+  },
+  "artifact": {
+    "sha256": "4a1a8452975c95f6c6ecc3fc8c5fd8c728e182d77d25e5f30ca511e38947fe53",
+    "bytes": 942078
+  }
+}

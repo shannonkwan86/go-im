@@ -20,6 +20,10 @@
     <button onclick="syncOffline()">拉取离线消息</button>
   </div>
   <div class="row">
+    <input id="ts" inputmode="numeric" placeholder="票据时间戳（Unix 秒）" />
+    <input id="sig" type="password" autocomplete="off" placeholder="票据签名（十六进制）" />
+  </div>
+  <div class="row">
     <input id="to" value="bob" placeholder="接收方 ID (如 bob)" />
     <input id="content" placeholder="输入消息内容..." />
     <button onclick="sendChat()">发送</button>
@@ -29,27 +33,47 @@
   <script>
     let ws = null;
     let lastSeq = 0;
+    let cursorUID = null;
 
     function appendLog(text) {
       const el = document.getElementById('log');
       const line = document.createElement('div');
       line.textContent = `[${new Date().toLocaleTimeString()}] ${text}`;
       el.appendChild(line);
+      if (el.childElementCount > 500) el.firstElementChild.remove();
       el.scrollTop = el.scrollHeight;
     }
 
     function connect() {
-      const uid = document.getElementById('uid').value.trim();
+      const uid = document.getElementById('uid').value;
       if (!uid) return alert('请输入用户 ID');
       if (ws) ws.close();
+      if (uid !== cursorUID) {
+        cursorUID = uid;
+        lastSeq = 0;
+      }
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      ws = new WebSocket(`${proto}://${location.host}/ws?uid=${encodeURIComponent(uid)}`);
-      ws.onopen = () => appendLog(`已连接为 ${uid}`);
-      ws.onclose = () => appendLog('连接已关闭');
-      ws.onerror = (e) => appendLog('连接错误');
-      ws.onmessage = (evt) => {
+      const query = new URLSearchParams({ uid });
+      const ts = document.getElementById('ts').value.trim();
+      const sig = document.getElementById('sig').value.trim();
+      if (ts) query.set('ts', ts);
+      if (sig) query.set('sig', sig);
+      const socket = new WebSocket(`${proto}://${location.host}/ws?${query}`);
+      ws = socket;
+      socket.onopen = () => {
+        if (ws === socket) appendLog(`已连接为 ${uid}`);
+      };
+      socket.onclose = () => {
+        if (ws === socket) appendLog('连接已关闭');
+      };
+      socket.onerror = () => {
+        if (ws === socket) appendLog('连接错误');
+      };
+      socket.onmessage = (evt) => {
+        if (ws !== socket) return;
         const pkt = JSON.parse(evt.data);
-        if (pkt.seq && pkt.seq > lastSeq) lastSeq = pkt.seq;
+        // History arrives in order. Realtime frames can precede older, unseen messages.
+        if (pkt.type === 'chat' && pkt.history === true && pkt.seq > lastSeq) lastSeq = pkt.seq;
         appendLog(`收到: ${evt.data}`);
       };
     }
@@ -60,7 +84,7 @@
 
     function sendChat() {
       if (!ws || ws.readyState !== WebSocket.OPEN) return alert('请先连接');
-      const to = document.getElementById('to').value.trim();
+      const to = document.getElementById('to').value;
       const content = document.getElementById('content').value.trim();
       if (!to || !content) return;
       const pkt = {

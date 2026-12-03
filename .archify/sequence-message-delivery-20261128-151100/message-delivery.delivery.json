@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "be0ac275-118b-4ba1-8510-6d2a3ba6f5f6",
+  "status": "current",
+  "command": "deliver",
+  "type": "sequence",
+  "input": "/home/gsh/Code/Projects/go-im/.archify/sequence-message-delivery-20261128-151100/candidate.json",
+  "output": "/home/gsh/Code/Projects/go-im/.archify/sequence-message-delivery-20261128-151100/message-delivery.html",
+  "specification": {
+    "sha256": "0464a07be0bcbfad9d150cabda54d2b2c8f6e0a858fb46f4411ff141951fd5b2",
+    "bytes": 7194
+  },
+  "artifact": {
+    "sha256": "2d4865b508a77a022a79edae3c8136c79344ed96b17c31f79249b5586a3a2b00",
+    "bytes": 941947
+  }
+}
