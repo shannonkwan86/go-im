@@ -9,7 +9,7 @@ import (
 
 func TestPacketTypeWireValues(t *testing.T) {
 	for _, tc := range []struct {
-		typ PacketType
+		typ  PacketType
 		wire string
 	}{
 		{TypeAuth, "auth"}, {TypeChat, "chat"}, {TypeAck, "ack"}, {TypeSync, "sync"},
@@ -64,7 +64,7 @@ func TestPacketJSONFieldsAndIntegerBoundaries(t *testing.T) {
 func TestPacketJSONPayloadBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		pkt Packet
+		pkt  Packet
 	}{
 		{"zero packet", Packet{}},
 		{"large content", Packet{Type: TypeChat, Content: strings.Repeat("好", 22_000), Timestamp: math.MaxInt64}},
