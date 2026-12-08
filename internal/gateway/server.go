@@ -149,25 +149,31 @@ func (s *Server) handleWS(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing uid query parameter"})
 		return
 	}
+	// 检验
 	if !s.validTicket(userID, c.Query("ts"), c.Query("sig"), time.Now()) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid ticket"})
 		return
 	}
+	// 停机
 	if !s.hub.beginHandshake() {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gateway shutting down"})
 		return
 	}
 	defer s.hub.endHandshake()
 
+	// 协议升级
 	conn, err := s.upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
 	}
 
+	// 创建对象，初始化
 	client := NewClient(userID, conn, s.hub, s.handler, s.sendBufSize)
 	client.operationTimeout = s.operationTimeout
 	client.pingPeriod = s.pingPeriod
+	// 注册和写 redis 路由
 	err = s.hub.Register(c.Request.Context(), client)
+	// 顺手踢掉旧设备
 	if errors.Is(err, errHubClosing) {
 		client.Close()
 		return

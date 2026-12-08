@@ -51,6 +51,7 @@ var errHubClosing = errors.New("gateway shutting down")
 
 // Register binds a client to this gateway, kicking any existing local session for the same user.
 func (h *Hub) Register(ctx context.Context, client *Client) error {
+	// 哈希 UserID 取出分段锁，同一个用户两次连接串行执行
 	lock := &h.bindLocks[maphash.String(h.bindSeed, client.UserID)%uint64(len(h.bindLocks))]
 	lock.Lock()
 	defer lock.Unlock()
