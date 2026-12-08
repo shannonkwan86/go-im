@@ -30,10 +30,12 @@ func (r *RedisRegistry) nodeKey(nodeID string) string {
 	return nodeKeyPrefix + nodeID
 }
 
+// 注册或者续命
 func (r *RedisRegistry) Register(ctx context.Context, nodeID, addr string) error {
 	return r.rdb.Set(ctx, r.nodeKey(nodeID), addr, r.ttl).Err()
 }
 
+// 后台协程，调用上面的 Register 续命
 func (r *RedisRegistry) StartHeartbeat(ctx context.Context, nodeID, addr string) <-chan struct{} {
 	interval := r.ttl / 3
 	if interval < time.Second {

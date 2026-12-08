@@ -83,7 +83,7 @@ func main() {
 
 	// Start consuming packets addressed to this gateway.
 	consumerDone, err := streamTransport.StartConsumer(ctx, cfg.NodeID, func(ctx context.Context, pkt protocol.Packet) error {
-		if pkt.Type == protocol.TypeKick {
+		if pkt.Type == protocol.TypeKick { // 跨机踢人
 			node, err := sessMgr.GetUserGateway(ctx, pkt.To)
 			if err != nil {
 				return err
@@ -93,7 +93,7 @@ func main() {
 			}
 			return nil
 		}
-		online, queued := hub.QueueLocalPacket(pkt.To, pkt)
+		online, queued := hub.QueueLocalPacket(pkt.To, pkt) // 区分没有塞进去的两种情况
 		if !online {
 			return message.ErrRecipientOffline
 		}
@@ -125,11 +125,14 @@ func main() {
 	// Graceful shutdown on SIGINT or SIGTERM.
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+
+	// 取数据不赋值纯阻塞等待
 	<-quit
 
 	log.Printf("[shutdown] stopping node=%s", cfg.NodeID)
 
 	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+	// 关闭 http 连接
 	if err := httpSrv.Shutdown(httpCtx); err != nil {
 		log.Printf("[shutdown] http shutdown failed: %v", err)
 		_ = httpSrv.Close()
@@ -137,6 +140,7 @@ func main() {
 	cancelHTTP()
 
 	wsCtx, cancelWS := context.WithTimeout(context.Background(), 5*time.Second)
+	// 关闭 WebSocket 连接，删除 Redis 会话。
 	if err := hub.CloseAll(wsCtx); err != nil {
 		log.Printf("[shutdown] websocket shutdown failed: %v", err)
 	}
@@ -146,6 +150,7 @@ func main() {
 	workersCtx, cancelWorkers := context.WithTimeout(context.Background(), 5*time.Second)
 	for _, done := range []<-chan struct{}{consumerDone, heartbeatDone} {
 		select {
+		// 空管道读数据会阻塞 ，关闭就放行。要么协程退出干净了，要么 5s 倒计时到了。
 		case <-done:
 		case <-workersCtx.Done():
 			log.Printf("[shutdown] background task shutdown timed out")
@@ -155,6 +160,7 @@ func main() {
 
 	registryCtx, cancelRegistry := context.WithTimeout(context.Background(), min(cfg.OperationTimeout, 5*time.Second))
 	defer cancelRegistry()
+	// 删除节点 nodeID
 	if err := reg.Unregister(registryCtx, cfg.NodeID); err != nil {
 		log.Printf("[shutdown] unregister node failed: %v", err)
 	}

@@ -15,12 +15,12 @@ import (
 	"github.com/google/uuid"
 )
 
-// LocalDeliverer is implemented by gateway.Hub to push a packet to a locally connected user.
+// LocalDeliverer 由 gateway.Hub 实现，用于把消息推送给连在本机的用户。
 type LocalDeliverer interface {
 	SendToLocalUser(userID string, pkt protocol.Packet) bool
 }
 
-// Service coordinates message persistence, routing, cross-gateway forwarding, and offline sync.
+// Service 负责协调消息落库、路由查询、跨网关转发和离线消息补拉。
 type Service struct {
 	nodeID    string
 	store     Store
@@ -48,8 +48,8 @@ func NewService(
 	}
 }
 
-// HandleChat processes an incoming chat packet from a connected client.
-// It returns an ACK packet for the sender once the message is idempotently persisted.
+// HandleChat 处理客户端发来的聊天包。
+// 消息幂等落库成功后，给发送者返回一个 ACK 回执包。
 func (s *Service) HandleChat(ctx context.Context, fromUserID string, pkt protocol.Packet) (protocol.Packet, error) {
 	start := time.Now()
 	defer func() { metrics.MessageDeliveryDuration.Observe(time.Since(start).Seconds()) }()
@@ -73,7 +73,7 @@ func (s *Service) handleSingleChat(ctx context.Context, pkt protocol.Packet) (pr
 		return protocol.Packet{}, fmt.Errorf("missing target user 'to'")
 	}
 
-	// 1. Idempotent persistence in MySQL (unique msg_id).
+	// 1. 幂等写入 MySQL（靠 msg_id 全局唯一索引去重）。
 	msg := &Message{
 		MsgID:      pkt.MsgID,
 		ChatType:   ChatTypeSingle,
@@ -90,7 +90,7 @@ func (s *Service) handleSingleChat(ctx context.Context, pkt protocol.Packet) (pr
 	pkt.Seq = msg.ID
 	pkt.Timestamp = msg.CreatedAt.UnixMilli()
 
-	// If duplicate retry, return ACK directly without re-delivering.
+	// 如果是客户端重试发来的重复消息，直接回 ACK，不再重复投递给接收方。
 	if !inserted {
 		metrics.MessagesTotal.WithLabelValues(ChatTypeSingle, "duplicate").Inc()
 		return protocol.Packet{
@@ -101,7 +101,7 @@ func (s *Service) handleSingleChat(ctx context.Context, pkt protocol.Packet) (pr
 		}, nil
 	}
 
-	// 2. Route to recipient's gateway.
+	// 2. 查路由并投递到接收方所在的网关。
 	s.deliverToUser(ctx, pkt.To, pkt)
 
 	return protocol.Packet{
@@ -124,15 +124,15 @@ func (s *Service) deliverToUser(ctx context.Context, targetUserID string, pkt pr
 		return
 	}
 
-	// Case A: User is offline -> message is already persisted in MySQL for offline pull.
+	// 情况 A：用户不在线 -> 消息已存进 MySQL，等用户上线后发 sync 补拉。
 	if targetNode == "" {
 		metrics.MessagesTotal.WithLabelValues(chatType, "offline").Inc()
 		return
 	}
 
-	// Case B: User is on this gateway instance -> push directly to local send queue.
+	// 情况 B：用户就连接在当前这台网关 -> 直接塞进本机用户的发送队列。
 	if targetNode == s.nodeID {
-		if ok := s.local.SendToLocalUser(targetUserID, pkt); ok {
+		if ok := s.local.SendToLocalUser(targetUserID, pkt); ok { // 这里是直接塞进了本机 bob 的发件箱
 			metrics.MessagesTotal.WithLabelValues(chatType, "delivered_local").Inc()
 		} else {
 			metrics.MessagesTotal.WithLabelValues(chatType, "offline").Inc()
@@ -140,7 +140,7 @@ func (s *Service) deliverToUser(ctx context.Context, targetUserID string, pkt pr
 		return
 	}
 
-	// Case C: User is on another gateway instance -> check liveness & publish to target Redis Stream.
+	// 情况 C：用户在另一台网关 -> 先查目标节点是否存活，活着就写入目标节点的 Redis Stream。
 	alive, err := s.registry.IsNodeAlive(ctx, targetNode)
 	if err != nil || !alive {
 		log.Printf("[message] target gateway=%s is dead/unreachable for user=%s, degraded to offline", targetNode, targetUserID)
@@ -149,7 +149,7 @@ func (s *Service) deliverToUser(ctx context.Context, targetUserID string, pkt pr
 	}
 
 	if s.transport != nil {
-		if err := s.transport.PublishToGateway(ctx, targetNode, pkt); err != nil {
+		if err := s.transport.PublishToGateway(ctx, targetNode, pkt); err != nil { // 写进对方redis
 			log.Printf("[message] publish to stream gw=%s failed: %v (degraded to offline)", targetNode, err)
 			metrics.MessagesTotal.WithLabelValues(chatType, "stream_error").Inc()
 			return
@@ -159,10 +159,14 @@ func (s *Service) deliverToUser(ctx context.Context, targetUserID string, pkt pr
 }
 
 func (s *Service) handleGroupChat(ctx context.Context, pkt protocol.Packet) (protocol.Packet, error) {
+
+	// 找群里都有什么人
 	members, err := s.store.ListGroupMembers(ctx, pkt.GroupID)
 	if err != nil {
 		return protocol.Packet{}, fmt.Errorf("list group members: %w", err)
 	}
+
+	// 校验发送者权限
 	if !slices.Contains(members, pkt.From) {
 		return protocol.Packet{}, fmt.Errorf("sender is not a member of the group")
 	}
@@ -172,12 +176,16 @@ func (s *Service) handleGroupChat(ctx context.Context, pkt protocol.Packet) (pro
 		FromUserID: pkt.From, Content: pkt.Content,
 		CreatedAt: time.UnixMilli(pkt.Timestamp).UTC(),
 	}
+
+	// 幂等存入，写扩散=1
 	inserted, err := s.store.SaveIdempotent(ctx, msg)
 	if err != nil {
 		return protocol.Packet{}, err
 	}
 	pkt.Seq = msg.ID
 	pkt.Timestamp = msg.CreatedAt.UnixMilli()
+
+	// 新消息复用单聊逻辑发送
 	if inserted {
 		for _, memberID := range members {
 			if memberID != pkt.From {
